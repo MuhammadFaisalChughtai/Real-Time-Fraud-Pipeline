@@ -1,0 +1,212 @@
+# Define a shared network for all services
+networks:
+  app_network:
+    driver: bridge
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.3.0
+    container_name: zookeeper
+    networks:
+      - app_network
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+
+  kafka:
+    image: confluentinc/cp-kafka:7.3.0
+    container_name: kafka
+    networks:
+      - app_network
+    ports:
+      - "9092:9092"
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+  postgres:
+    image: postgres:14-alpine
+    container_name: postgres
+    networks:
+      - app_network
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  minio:
+    image: minio/minio:RELEASE.2023-03-20T20-16-18Z
+    container_name: minio
+    networks:
+      - app_network
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: server /data --console-address ":9001"
+
+  producer:
+    build: # YOUR PREFERENCE
+      context: .
+      dockerfile: producer/Dockerfile
+    container_name: producer
+    networks:
+      - app_network
+    depends_on:
+      - kafka
+    restart: always # YOUR PREFERENCE
+
+  inference_api:
+    build: # YOUR PREFERENCE
+      context: .
+      dockerfile: inference_api/Dockerfile
+    container_name: inference_api
+    networks:
+      - app_network
+    ports:
+      - "8000:8000"
+
+  spark-master:
+    build: # YOUR PREFERENCE
+      context: .
+      dockerfile: pyspark_app/Dockerfile
+    container_name: spark-master
+    networks:
+      - app_network
+    command: >
+      /opt/bitnami/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "8081:8080"
+      - "7077:7077"
+    env_file:
+      - .env
+
+  spark-worker:
+    build: # YOUR PREFERENCE
+      context: .
+      dockerfile: pyspark_app/Dockerfile
+    container_name: spark-worker
+    networks:
+      - app_network
+    command: >
+      /opt/bitnami/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    depends_on:
+      - spark-master
+    env_file:
+      - .env
+
+  adminer: # YOUR PREFERENCE
+    image: adminer:latest
+    container_name: adminer
+    networks:
+      - app_network
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+    ports:
+      - "8083:8080"
+    depends_on:
+      - postgres
+
+  postgres-airflow-db:
+    image: postgres:13
+    container_name: postgres-airflow-db
+    networks:
+      - app_network
+    environment:
+      - POSTGRES_USER=airflow
+      - POSTGRES_PASSWORD=airflow
+      - POSTGRES_DB=airflow
+    volumes:
+      - airflow-db-data:/var/lib/postgresql/data
+
+  airflow-init:
+    build: # YOUR PREFERENCE
+      context: .
+      dockerfile: airflow/Dockerfile
+    networks:
+      - app_network
+    depends_on:
+      - postgres-airflow-db
+    env_file:
+      - .env
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres-airflow-db:5432/airflow
+    entrypoint: /bin/bash
+    command: -c "airflow db init && airflow users create --username airflow --password airflow --firstname Anonymous --lastname User --role Admin --email admin@example.org"
+
+  airflow-webserver:
+    build: # YOUR PREFERENCE
+      context: .
+      dockerfile: airflow/Dockerfile
+    container_name: airflow-webserver
+    networks:
+      - app_network
+    depends_on:
+      - airflow-scheduler
+    ports:
+      - "8082:8080"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./pyspark_app:/app
+      - ./dbt_project/streamguard_dbt:/opt/airflow/dbt
+      - ~/.dbt/profiles.yml:/opt/airflow/dbt_profiles/profiles.yml
+    env_file:
+      - .env
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres-airflow-db:5432/airflow
+    command: webserver
+
+  airflow-scheduler:
+    build: # YOUR PREFERENCE
+      context: .
+      dockerfile: airflow/Dockerfile
+    container_name: airflow-scheduler
+    networks:
+      - app_network
+    depends_on:
+      - airflow-init
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./pyspark_app:/app
+      - ./dbt_project/streamguard_dbt:/opt/airflow/dbt
+      - ~/.dbt/profiles.yml:/opt/airflow/dbt_profiles/profiles.yml
+    env_file:
+      - .env
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres-airflow-db:5432/airflow
+    command: scheduler
+
+  spark-submit-ingestion:
+    build:
+      context: .
+      dockerfile: pyspark_app/Dockerfile
+    container_name: spark-submit-ingestion
+    depends_on:
+      - spark-master
+      - kafka
+    command: >
+      spark-submit
+      --master spark://spark-master:7077
+      --conf spark.cores.max=1
+      ingest_app.py
+    restart: on-failure
+volumes:
+  pgdata:
+  airflow-db-data:

@@ -6,6 +6,15 @@ __pycache__/
 # C extensions
 *.so
 
+# dbt_project
+dbt_project/streamguard_dbt/target/
+dbt_project/streamguard_dbt/bt_packages/
+dbt_project/logs/
+
+target/
+dbt_packages/
+logs/
+
 # Distribution / packaging
 .Python
 build/
